@@ -1,0 +1,84 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # macOS x64 (macos-13) dropped: Apple Silicon only.
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12" # fetch-ffmpeg.sh unzips via python
+      - name: Linux deps
+        if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config build-essential libglib2.0-dev libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libvulkan-dev glslc glslang-tools spirv-headers libshaderc-dev patchelf
+      # whisper.cpp's Vulkan backend needs the SDK on Windows; Linux uses
+      # the apt packages above. Accelerates whisper on NVIDIA/AMD/Intel
+      # without shipping CUDA DLLs. macOS stays on Metal.
+      - name: Vulkan SDK (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          curl -fL -o vulkan-sdk.exe https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-sdk.exe
+          ./vulkan-sdk.exe --accept-licenses --default-answer --confirm-command install
+          sdk_dir="$(ls -d /c/VulkanSDK/*/ | tail -1)"
+          echo "VULKAN_SDK=${sdk_dir%/}" >> "$GITHUB_ENV"
+          echo "${sdk_dir%/}/Bin" >> "$GITHUB_PATH"
+      # Sidecars first: cargo test's build script requires src-tauri/binaries
+      # (gitignored), so Tests fail on a clean checkout without them.
+      - name: Build whisper sidecar
+        run: bash scripts/build-whisper.sh
+        env:
+          WHISPER_CUDA: "0" # CUDA builds are a follow-up; Vulkan covers win/linux GPUs
+          WHISPER_VULKAN: ${{ matrix.os == 'macos-latest' && '0' || '1' }}
+      - name: Fetch ffmpeg sidecar
+        run: bash scripts/fetch-ffmpeg.sh
+      - name: Tests
+        run: npm ci && npm test && cargo test --manifest-path src-tauri/Cargo.toml
+      - run: npm run tauri:build -- --target ${{ matrix.target }}
+        env:
+          # Required for updater .sig + latest.json; without the secrets the
+          # build still succeeds but is unsigned and the updater cannot install it.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      - uses: softprops/action-gh-release@v2
+        with:
+          # Tauri 2 bundles live in per-format subdirs of bundle/ (dmg/,
+          # msi/, nsis/, deb/, rpm/, appimage/, pacman/) — flat globs
+          # match nothing, and bundle/** floods the release with the
+          # AppImage staging tree.
+          fail_on_unmatched_files: false
+          files: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.zip
+            src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
+            src-tauri/target/${{ matrix.target }}/release/bundle/rpm/*.rpm
+            src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            src-tauri/target/${{ matrix.target }}/release/bundle/pacman/*.tar.gz
+            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.msi
+            src-tauri/target/${{ matrix.target }}/release/bundle/msi/*.sig
+            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.exe
+            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*.sig
+            src-tauri/target/${{ matrix.target }}/release/bundle/latest.json
+      # Unsigned builds: no Apple/Windows code signing. The updater still
+      # signs artifacts with `npx tauri signer generate` (see README).
